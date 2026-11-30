@@ -7,27 +7,23 @@ import time
 from zoneinfo import ZoneInfo
 
 import firebase_admin
-import requests
 from firebase_admin import credentials, firestore
 from flask import Flask, redirect, render_template_string, request, session
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+import requests
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("AuthServer")
+logger = logging.getLogger("RenderAuthServer")
 
 JST = ZoneInfo("Asia/Tokyo")
-
-# ==========================================
-# 環境変数設定
-# ==========================================
 PORT = int(os.getenv("PORT", "10000"))
 WEB_URL = os.getenv("WEB_URL", "").rstrip("/")
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or "").strip()
 CLIENT_ID = (os.getenv("DISCORD_CLIENT_ID") or "").strip()
 CLIENT_SECRET = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
-
 TARGET_GUILD_ID_RAW = os.getenv("TARGET_GUILD_ID", "").strip()
 TARGET_GUILD_ID = int(TARGET_GUILD_ID_RAW) if TARGET_GUILD_ID_RAW.isdigit() else None
+REDIRECT_URI = f"{WEB_URL}/oauth/callback" if WEB_URL else f"http://localhost:{PORT}/oauth/callback"
 
 
 def _env_int(name: str, default: int = 0) -> int:
@@ -35,9 +31,13 @@ def _env_int(name: str, default: int = 0) -> int:
     return int(raw) if raw.lstrip("-").isdigit() else default
 
 
+# 0:00〜8:59 の間は停止（9:00〜23:59 が許可）
+AUTH_BLOCK_START_HOUR = max(0, min(23, _env_int("AUTH_BLOCK_START_HOUR", 0)))
+AUTH_BLOCK_END_HOUR = max(0, min(24, _env_int("AUTH_BLOCK_END_HOUR", 9)))
+
 MEMBER_ROLE_ID = _env_int("MEMBER_ROLE_ID", 0)
-LOG_CHANNEL_ID = _env_int("LOG_CHANNEL_ID", 0)
-MOD_LOG_CHANNEL_ID = _env_int("MOD_LOG_CHANNEL_ID", LOG_CHANNEL_ID)
+LEGACY_LOG_CHANNEL_ID = _env_int("LOG_CHANNEL_ID", 0)
+MOD_LOG_CHANNEL_ID = _env_int("MOD_LOG_CHANNEL_ID", LEGACY_LOG_CHANNEL_ID)
 
 ROLE_IDS = {
     "野球好き": _env_int("ROLE_BASEBALL_ID", 0),
@@ -51,7 +51,7 @@ ROLE_IDS = {
 }
 
 # ==========================================
-# Firestore 初期化
+# Firebase 初期化
 # ==========================================
 firebase_creds_json = (
     os.getenv("FIREBASE_CREDENTIALS") or os.getenv("FIREBASE_CREDENTIALS_JSON") or ""
@@ -65,44 +65,38 @@ if firebase_creds_json:
         cred = credentials.Certificate(cred_dict)
         if not firebase_admin._apps:
             firebase_admin.initialize_app(cred)
-        logger.info("Firebase Admin SDK initialized.")
     except Exception as e:
         logger.error(f"Firebase init error: {e}")
 
 db = firestore.client() if firebase_admin._apps else None
 
-# ==========================================
-# Flask 初期化
-# ==========================================
-app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
-state_serializer = URLSafeTimedSerializer(app.secret_key)
-
-
-def get_base_url() -> str:
-    if WEB_URL:
-        return WEB_URL
-    host_url = request.host_url.rstrip("/")
-    if host_url.startswith("http://") and request.headers.get("X-Forwarded-Proto") == "https":
-        host_url = "https://" + host_url[len("http://"):]
-    return host_url
-
-
-def make_verify_url(user_id: int) -> str:
-    token = state_serializer.dumps({"user_id": user_id, "purpose": "verify"})
-    return f"{get_base_url()}/v/{token}"
-
 
 # ==========================================
-# ネットワーク・Firestore ヘルパー
+# 時間帯制限ヘルパー（JST）
 # ==========================================
-def _get_client_ip() -> str:
-    ip_address = request.headers.get("X-Forwarded-For", request.remote_addr) or "unknown"
-    if "," in ip_address:
-        ip_address = ip_address.split(",")[0].strip()
-    return ip_address
+def is_auth_time_allowed() -> tuple[bool, str]:
+    now_jst = datetime.datetime.now(JST)
+    hour = now_jst.hour
+    if AUTH_BLOCK_START_HOUR < AUTH_BLOCK_END_HOUR:
+        blocked = AUTH_BLOCK_START_HOUR <= hour < AUTH_BLOCK_END_HOUR
+    elif AUTH_BLOCK_START_HOUR > AUTH_BLOCK_END_HOUR:
+        # 日跨ぎ指定にも対応
+        blocked = hour >= AUTH_BLOCK_START_HOUR or hour < AUTH_BLOCK_END_HOUR
+    else:
+        blocked = False
+
+    if blocked:
+        allow_start = f"{AUTH_BLOCK_END_HOUR % 24:02d}:00"
+        return (
+            False,
+            f"現在（{now_jst.strftime('%H:%M')} JST）は認証の受付時間外です。認証可能時間は {allow_start}〜23:59 です。",
+        )
+    return True, ""
 
 
+# ==========================================
+# ネットワーク解析 & Firestore ヘルパー
+# ==========================================
 def parse_user_agent(ua: str) -> str:
     if not ua:
         return "不明"
@@ -244,7 +238,7 @@ def _ip_doc_id(ip: str) -> str:
 
 
 def is_ip_blocked(ip: str) -> dict | None:
-    if not db or not ip or ip in ("unknown", "127.0.0.1", "::1"):
+    if not db or not ip or ip in ("unknown", "IP not recorded", "IP fetch failed", "Database not connected"):
         return None
     try:
         doc = db.collection("blocked_ips").document(_ip_doc_id(ip)).get()
@@ -258,29 +252,6 @@ def is_ip_blocked(ip: str) -> dict | None:
     except Exception as e:
         logger.warning(f"is_ip_blocked error: {e}")
     return None
-
-
-def is_user_verified(user_id: int) -> dict | None:
-    if not db:
-        return None
-    try:
-        doc = db.collection("verifications").document(str(user_id)).get()
-        if doc.exists:
-            d = doc.to_dict() or {}
-            if d.get("username") or d.get("ip"):
-                return d
-    except Exception:
-        pass
-    return None
-
-
-def save_verification_data(user_id: int, data_dict: dict):
-    if not db:
-        return
-    try:
-        db.collection("verifications").document(str(user_id)).set(data_dict, merge=True)
-    except Exception as e:
-        logger.error(f"Firestore save error: {e}")
 
 
 def get_blacklisted_server_ids() -> set[str]:
@@ -307,61 +278,90 @@ def find_same_ip_users(user_id: int, ip: str) -> list[dict]:
     return matches
 
 
-def discord_bot_headers() -> dict:
-    return {
-        "Authorization": f"Bot {BOT_TOKEN}",
-        "Content-Type": "application/json",
+def save_user_data(user_id: int, data_dict: dict):
+    if not db:
+        return
+    try:
+        db.collection("verifications").document(str(user_id)).set(data_dict, merge=True)
+    except Exception as e:
+        logger.error(f"Firestore save error: {e}")
+
+
+def is_user_verified(user_id: int) -> dict | None:
+    if not db:
+        return None
+    try:
+        doc = db.collection("verifications").document(str(user_id)).get()
+        if doc.exists:
+            d = doc.to_dict() or {}
+            if d.get("username") or d.get("ip"):
+                return d
+    except Exception:
+        pass
+    return None
+
+
+# ==========================================
+# Discord REST API ヘルパー
+# ==========================================
+def discord_add_role(user_id: int, role_id: int):
+    if not BOT_TOKEN or not TARGET_GUILD_ID or not role_id:
+        return
+    url = f"https://discord.com/api/v10/guilds/{TARGET_GUILD_ID}/members/{user_id}/roles/{role_id}"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}"}
+    try:
+        r = requests.put(url, headers=headers, timeout=10)
+        if r.status_code not in (200, 204):
+            logger.warning(f"Discord role assign failed ({role_id}): {r.status_code} {r.text}")
+    except Exception as e:
+        logger.warning(f"Discord role assign error: {e}")
+
+
+def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
+    if not BOT_TOKEN or MOD_LOG_CHANNEL_ID == 0:
+        return
+    url = f"https://discord.com/api/v10/channels/{MOD_LOG_CHANNEL_ID}/messages"
+    headers = {"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"}
+    payload = {
+        "embeds": [
+            {
+                "title": title[:256],
+                "description": description[:4000],
+                "color": color,
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+        ]
     }
-
-
-def add_guild_member_role(guild_id: int, user_id: int, role_id: int):
-    if not BOT_TOKEN or not guild_id or not user_id or not role_id:
-        return
     try:
-        url = f"https://discord.com/api/v10/guilds/{guild_id}/members/{user_id}/roles/{role_id}"
-        requests.put(url, headers=discord_bot_headers(), timeout=10)
+        r = requests.post(url, headers=headers, json=payload, timeout=10)
+        if r.status_code not in (200, 201):
+            logger.warning(f"Discord log send failed: {r.status_code} {r.text}")
     except Exception as e:
-        logger.warning(f"Role assign error (role={role_id}): {e}")
-
-
-def send_discord_log(channel_id: int, title: str, description: str, color: int = 0x5865F2):
-    if not BOT_TOKEN or not channel_id:
-        return
-    try:
-        url = f"https://discord.com/api/v10/channels/{channel_id}/messages"
-        payload = {
-            "embeds": [
-                {
-                    "title": title[:256],
-                    "description": description[:4000],
-                    "color": color,
-                    "timestamp": datetime.datetime.now(JST).isoformat(),
-                }
-            ]
-        }
-        requests.post(url, headers=discord_bot_headers(), json=payload, timeout=10)
-    except Exception as e:
-        logger.warning(f"Discord log error ({channel_id}): {e}")
+        logger.warning(f"Discord log send error: {e}")
 
 
 # ==========================================
-# HTML テンプレート
+# Flask アプリ
 # ==========================================
-VERIFY_PAGE_HTML = """
+app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
+state_serializer = URLSafeTimedSerializer(app.secret_key)
+
+HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>サーバー認証</title></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>認証</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:420px;">
     <h1>サーバー認証</h1>
-    <p style="color:#b4b4bc;">下のボタンを押してDiscordアカウントで認証してください（リンク有効期限: 15分）。</p>
+    <p style="color:#b4b4bc;">下のボタンを押してDiscordアカウントで認証してください（リンク有効期限: 15分／利用時間: 9:00〜23:59）。</p>
     <a href="/oauth/login/{{ user_id }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">Discordで認証する</a>
   </div>
 </body>
 </html>
 """
 
-SUCCESS_PAGE_HTML = """
+SUCCESS_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>認証成功</title></head>
@@ -375,7 +375,7 @@ SUCCESS_PAGE_HTML = """
 </html>
 """
 
-QUESTIONNAIRE_PAGE_HTML = """
+QUESTIONNAIRE_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>アンケート</title></head>
@@ -399,7 +399,7 @@ QUESTIONNAIRE_PAGE_HTML = """
 </html>
 """
 
-DONE_PAGE_HTML = """
+DONE_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja"><head><meta charset="UTF-8"><title>完了</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
@@ -411,7 +411,7 @@ DONE_PAGE_HTML = """
 </html>
 """
 
-BLOCKED_PAGE_HTML = """
+BLOCKED_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja"><head><meta charset="UTF-8"><title>アクセス拒否</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
@@ -423,45 +423,54 @@ BLOCKED_PAGE_HTML = """
 </html>
 """
 
-# ==========================================
-# ルーティング
-# ==========================================
+
+def _get_client_ip() -> str:
+    ip_address = request.headers.get("X-Forwarded-For", request.remote_addr) or "unknown"
+    if "," in ip_address:
+        ip_address = ip_address.split(",")[0].strip()
+    return ip_address
+
+
 @app.route("/")
 @app.route("/ping")
+@app.route("/health")
 def ping():
     return "Auth server is running!", 200
 
 
-@app.route("/url/<int:user_id>")
-def get_verify_link_plain(user_id):
-    return make_verify_url(user_id), 200
-
-
 def _render_verify_for_user(user_id: int):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     ip_address = _get_client_ip()
     blocked_info = is_ip_blocked(ip_address)
     if blocked_info:
         exp_str = blocked_info.get("expires_at_str", "無期限")
         return render_template_string(
-            BLOCKED_PAGE_HTML,
+            BLOCKED_TEMPLATE,
             msg=f"このIPアドレスは制限されています（理由: {blocked_info.get('reason', '制限中')} / 解除予定: {exp_str}）。",
         ), 403
 
     if is_user_verified(user_id):
-        return render_template_string(SUCCESS_PAGE_HTML, user_id=user_id)
+        return render_template_string(SUCCESS_TEMPLATE, user_id=user_id)
 
     session["target_user_id"] = user_id
-    return render_template_string(VERIFY_PAGE_HTML, user_id=user_id)
+    return render_template_string(HTML_TEMPLATE, user_id=user_id)
 
 
 @app.route("/v/<token>")
 def verify_token(token):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     try:
         payload = state_serializer.loads(token, max_age=900)
         user_id = int(payload.get("user_id"))
     except (BadSignature, SignatureExpired, ValueError, TypeError):
         return render_template_string(
-            BLOCKED_PAGE_HTML,
+            BLOCKED_TEMPLATE,
             msg="認証リンクの有効期限（15分）が切れているか、無効なURLです。Discordから再度ボタンを押してください。",
         ), 400
     return _render_verify_for_user(user_id)
@@ -474,22 +483,23 @@ def verify(user_id):
 
 @app.route("/oauth/login/<int:user_id>")
 def oauth_login(user_id):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     session["target_user_id"] = user_id
     state_token = state_serializer.dumps({"user_id": user_id})
-    redirect_uri = f"{get_base_url()}/oauth/callback"
-    auth_url = (
-        f"https://discord.com/api/oauth2/authorize"
-        f"?client_id={CLIENT_ID}"
-        f"&redirect_uri={requests.utils.quote(redirect_uri, safe='')}"
-        f"&response_type=code"
-        f"&scope=identify%20email%20guilds%20guilds.join"
-        f"&state={state_token}"
+    return redirect(
+        f"https://discord.com/api/oauth2/authorize?client_id={CLIENT_ID}&redirect_uri={REDIRECT_URI}&response_type=code&scope=identify%20email%20guilds%20guilds.join&state={state_token}"
     )
-    return redirect(auth_url)
 
 
 @app.route("/oauth/callback")
 def oauth_callback():
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     code = request.args.get("code")
     state_param = request.args.get("state")
     user_id = None
@@ -512,11 +522,9 @@ def oauth_callback():
     blocked_info = is_ip_blocked(ip_address)
     if blocked_info:
         return render_template_string(
-            BLOCKED_PAGE_HTML,
+            BLOCKED_TEMPLATE,
             msg=f"このIPアドレスは制限中です（解除予定: {blocked_info.get('expires_at_str', '無期限')}）。",
         ), 403
-
-    redirect_uri = f"{get_base_url()}/oauth/callback"
 
     try:
         token_res = requests.post(
@@ -526,7 +534,7 @@ def oauth_callback():
                 "client_secret": CLIENT_SECRET,
                 "grant_type": "authorization_code",
                 "code": code,
-                "redirect_uri": redirect_uri,
+                "redirect_uri": REDIRECT_URI,
             },
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             timeout=10,
@@ -551,29 +559,17 @@ def oauth_callback():
         logger.error(f"User info fetch error: {e}")
         return "User info error", 500
 
-    if TARGET_GUILD_ID and BOT_TOKEN:
-        try:
-            requests.put(
-                f"https://discord.com/api/v10/guilds/{TARGET_GUILD_ID}/members/{user_id}",
-                headers=discord_bot_headers(),
-                json={"access_token": access_token},
-                timeout=10,
-            )
-        except Exception as e:
-            logger.warning(f"Guild join error: {e}")
-
-    uid = int(user_info.get("id") or user_id)
-    username = user_info.get("username", str(uid))
+    username = user_info.get("username", str(user_id))
     global_name = user_info.get("global_name") or username
     avatar_hash = user_info.get("avatar")
     banner_hash = user_info.get("banner")
     avatar_url = (
-        f"https://cdn.discordapp.com/avatars/{uid}/{avatar_hash}.png?size=512"
+        f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.png?size=512"
         if avatar_hash
         else "デフォルトアイコン"
     )
     banner_url = (
-        f"https://cdn.discordapp.com/banners/{uid}/{banner_hash}.png?size=1024"
+        f"https://cdn.discordapp.com/banners/{user_id}/{banner_hash}.png?size=1024"
         if banner_hash
         else "バナーなし"
     )
@@ -583,19 +579,29 @@ def oauth_callback():
     hit_blacklisted = blacklisted_ids & user_guild_ids
     if hit_blacklisted:
         reason_str = f"禁止サーバー所属検知 (ID: {', '.join(hit_blacklisted)})"
-        send_discord_log(
-            MOD_LOG_CHANNEL_ID,
+        discord_send_mod_log(
             "🚫 禁止サーバー所属のため認証拒否",
-            f"**ユーザー:** <@{uid}> (`{username}` / `{uid}`)\n**検知サーバーID:** `{', '.join(hit_blacklisted)}`\n**IP:** `{ip_address}`",
+            f"**ユーザー:** <@{user_id}> (`{username}` / `{user_id}`)\n**検知サーバーID:** `{', '.join(hit_blacklisted)}`\n**IP:** `{ip_address}`",
             color=0xED4245,
         )
-        return render_template_string(BLOCKED_PAGE_HTML, msg=reason_str), 403
+        return render_template_string(BLOCKED_TEMPLATE, msg=reason_str), 403
+
+    if TARGET_GUILD_ID and BOT_TOKEN:
+        try:
+            requests.put(
+                f"https://discord.com/api/v10/guilds/{TARGET_GUILD_ID}/members/{user_id}",
+                headers={"Authorization": f"Bot {BOT_TOKEN}", "Content-Type": "application/json"},
+                json={"access_token": access_token},
+                timeout=10,
+            )
+        except Exception as e:
+            logger.warning(f"Guild join error: {e}")
 
     net_info = resolve_network_details(ip_address, user_agent)
     guild_names = [f"{g.get('name')} ({g.get('id')})" for g in guilds_list[:25]]
-    same_ip_others = find_same_ip_users(uid, ip_address)
+    same_ip_others = find_same_ip_users(user_id, ip_address)
 
-    created_at_ts = ((uid >> 22) + 1420070400000) / 1000.0
+    created_at_ts = ((user_id >> 22) + 1420070400000) / 1000.0
     age_days = max(0, int((time.time() - created_at_ts) // 86400))
     suspicious_flags = []
     if age_days <= 7:
@@ -607,7 +613,7 @@ def oauth_callback():
         suspicious_flags.append(f"同一IPの別アカウントあり: {other_list}")
 
     oauth_data = {
-        "user_id": str(uid),
+        "user_id": str(user_id),
         "username": username,
         "display_name": global_name,
         "email": user_info.get("email", "none"),
@@ -631,17 +637,16 @@ def oauth_callback():
         "user_agent": net_info["user_agent"],
         "updated_at": datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
     }
-    save_verification_data(uid, oauth_data)
+    save_user_data(user_id, oauth_data)
 
-    if TARGET_GUILD_ID and MEMBER_ROLE_ID:
-        add_guild_member_role(TARGET_GUILD_ID, uid, MEMBER_ROLE_ID)
+    if MEMBER_ROLE_ID != 0:
+        discord_add_role(user_id, MEMBER_ROLE_ID)
 
-    send_discord_log(
-        MOD_LOG_CHANNEL_ID,
+    discord_send_mod_log(
         "✅ ユーザー認証完了",
         (
             f"**表示名 / 名前:** {global_name} (`{username}`)\n"
-            f"**ユーザーID:** `{uid}`\n"
+            f"**ユーザーID:** `{user_id}`\n"
             f"**IP / 郵便番号:** `{ip_address}` / `{net_info['postal']}` ({net_info['geo']})\n"
             f"**ISP / 逆引き:** {net_info['isp']} / `{net_info['reverse_dns']}`\n"
             f"**機種・環境:** {net_info['device']}\n"
@@ -651,24 +656,31 @@ def oauth_callback():
     )
 
     if suspicious_flags:
-        send_discord_log(
-            MOD_LOG_CHANNEL_ID,
+        discord_send_mod_log(
             "⚠️ 要警戒アカウント・サブ垢検知",
-            f"**対象:** <@{uid}> (`{username}` / `{uid}`)\n**IP:** `{ip_address}`\n**検知内容:**\n• " + "\n• ".join(suspicious_flags),
+            f"**対象:** <@{user_id}> (`{username}` / `{user_id}`)\n**IP:** `{ip_address}`\n**検知内容:**\n• " + "\n• ".join(suspicious_flags),
             color=0xFEE75C,
         )
 
-    return render_template_string(SUCCESS_PAGE_HTML, user_id=uid)
+    return render_template_string(SUCCESS_TEMPLATE, user_id=user_id)
 
 
 @app.route("/questions/<int:user_id>")
 def questions_page(user_id):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     session["target_user_id"] = user_id
-    return render_template_string(QUESTIONNAIRE_PAGE_HTML, user_id=user_id)
+    return render_template_string(QUESTIONNAIRE_TEMPLATE, user_id=user_id)
 
 
 @app.route("/submit-answers/<int:user_id>", methods=["POST"])
 def submit_answers(user_id):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
     answers = {
         "q1_funny": request.form.get("q1_funny", ""),
         "q2_platform": request.form.get("q2_platform", ""),
@@ -693,13 +705,8 @@ def submit_answers(user_id):
         if key in hobby and r_id != 0:
             roles_to_add.append(r_id)
 
-    if TARGET_GUILD_ID:
-        for r_id in roles_to_add:
-            add_guild_member_role(TARGET_GUILD_ID, user_id, r_id)
+    for r_id in roles_to_add:
+        discord_add_role(user_id, r_id)
 
-    save_verification_data(user_id, {"answers": answers})
-    return render_template_string(DONE_PAGE_HTML)
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+    save_user_data(user_id, {"answers": answers})
+    return render_template_string(DONE_TEMPLATE)
