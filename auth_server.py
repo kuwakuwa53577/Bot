@@ -80,7 +80,6 @@ def is_auth_time_allowed() -> tuple[bool, str]:
     if AUTH_BLOCK_START_HOUR < AUTH_BLOCK_END_HOUR:
         blocked = AUTH_BLOCK_START_HOUR <= hour < AUTH_BLOCK_END_HOUR
     elif AUTH_BLOCK_START_HOUR > AUTH_BLOCK_END_HOUR:
-        # 日跨ぎ指定にも対応
         blocked = hour >= AUTH_BLOCK_START_HOUR or hour < AUTH_BLOCK_END_HOUR
     else:
         blocked = False
@@ -341,7 +340,7 @@ def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
 
 
 # ==========================================
-# Flask アプリ
+# Flask アプリ（認証・アンケート専用）
 # ==========================================
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
@@ -710,3 +709,7 @@ def submit_answers(user_id):
 
     save_user_data(user_id, {"answers": answers})
     return render_template_string(DONE_TEMPLATE)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT, debug=False)
