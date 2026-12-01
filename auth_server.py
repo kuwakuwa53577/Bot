@@ -18,7 +18,12 @@ logger = logging.getLogger("RenderAuthServer")
 
 JST = ZoneInfo("Asia/Tokyo")
 PORT = int(os.getenv("PORT", "10000"))
-WEB_URL = os.getenv("WEB_URL", "").rstrip("/")
+WEB_URL = (
+    os.getenv("WEB_URL")
+    or os.getenv("AUTH_WEB_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or ""
+).rstrip("/")
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or "").strip()
 CLIENT_ID = (os.getenv("DISCORD_CLIENT_ID") or "").strip()
 CLIENT_SECRET = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
@@ -32,7 +37,6 @@ def _env_int(name: str, default: int = 0) -> int:
     return int(raw) if raw.lstrip("-").isdigit() else default
 
 
-# 0:00〜8:59 の間は停止（9:00〜23:59 が許可）
 AUTH_BLOCK_START_HOUR = max(0, min(23, _env_int("AUTH_BLOCK_START_HOUR", 0)))
 AUTH_BLOCK_END_HOUR = max(0, min(24, _env_int("AUTH_BLOCK_END_HOUR", 9)))
 
@@ -51,9 +55,6 @@ ROLE_IDS = {
     "スマホ勢": _env_int("ROLE_MOBILE_ID", 0),
 }
 
-# ==========================================
-# Firebase 初期化
-# ==========================================
 firebase_creds_json = (
     os.getenv("FIREBASE_CREDENTIALS") or os.getenv("FIREBASE_CREDENTIALS_JSON") or ""
 ).strip()
@@ -73,9 +74,6 @@ if firebase_creds_json:
 db = firestore.client() if firebase_admin._apps else None
 
 
-# ==========================================
-# 時間帯制限ヘルパー（JST）
-# ==========================================
 def is_auth_time_allowed() -> tuple[bool, str]:
     now_jst = datetime.datetime.now(JST)
     hour = now_jst.hour
@@ -95,9 +93,6 @@ def is_auth_time_allowed() -> tuple[bool, str]:
     return True, ""
 
 
-# ==========================================
-# ネットワーク解析 & Firestore ヘルパー
-# ==========================================
 def parse_user_agent(ua: str) -> str:
     if not ua:
         return "不明"
@@ -301,9 +296,6 @@ def get_user_data(user_id: int) -> dict | None:
     return None
 
 
-# ==========================================
-# Discord REST API ヘルパー
-# ==========================================
 def discord_add_role(user_id: int, role_id: int) -> bool:
     if not BOT_TOKEN or not TARGET_GUILD_ID or not role_id:
         logger.warning(
@@ -347,9 +339,6 @@ def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
         logger.warning(f"Discord log send error: {e}")
 
 
-# ==========================================
-# Flask アプリ
-# ==========================================
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
 state_serializer = URLSafeTimedSerializer(app.secret_key)
@@ -516,7 +505,6 @@ def oauth_login(user_id):
 
 @app.route("/oauth/callback")
 def oauth_callback():
-    """ステップ1: Discord OAuthでメールアドレス・プロフィールをFirestoreに保存し、IP取得ページへ誘導"""
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
@@ -610,7 +598,6 @@ def oauth_callback():
 
     guild_names = [f"{g.get('name')} ({g.get('id')})" for g in guilds_list[:25]]
 
-    # ここでメールアドレス・プロフィールをFirestoreへ保存
     save_user_data(
         user_id,
         {
@@ -627,13 +614,11 @@ def oauth_callback():
         },
     )
 
-    ip_verify_url = _build_ip_verify_url(user_id)
-    return redirect(ip_verify_url)
+    return redirect(_build_ip_verify_url(user_id))
 
 
 @app.route("/ip-verify/<token>")
 def ip_verify_page(token):
-    """ステップ2: WebページにアクセスしたときのIPアドレスを取得・保存し、メンバーロールを付与"""
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
@@ -785,4 +770,6 @@ def submit_answers(user_id):
 
 
 if __name__ == "__main__":
+    if not WEB_URL:
+        logger.warning("WEB_URL / RENDER_EXTERNAL_URL is empty; OAuth redirect_uri will fall back to localhost.")
     app.run(host="0.0.0.0", port=PORT, debug=False)
