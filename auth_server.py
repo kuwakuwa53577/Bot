@@ -4,6 +4,7 @@ import logging
 import os
 import socket
 import time
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import firebase_admin
@@ -65,6 +66,7 @@ if firebase_creds_json:
         cred = credentials.Certificate(cred_dict)
         if not firebase_admin._apps:
             firebase_admin.initialize_app(cred)
+        logger.info("Firebase initialized in auth_server.")
     except Exception as e:
         logger.error(f"Firebase init error: {e}")
 
@@ -279,41 +281,47 @@ def find_same_ip_users(user_id: int, ip: str) -> list[dict]:
 
 def save_user_data(user_id: int, data_dict: dict):
     if not db:
+        logger.warning("Firestore db is None; save_user_data skipped.")
         return
     try:
         db.collection("verifications").document(str(user_id)).set(data_dict, merge=True)
     except Exception as e:
-        logger.error(f"Firestore save error: {e}")
+        logger.error(f"Firestore save error ({user_id}): {e}")
 
 
-def is_user_verified(user_id: int) -> dict | None:
+def get_user_data(user_id: int) -> dict | None:
     if not db:
         return None
     try:
         doc = db.collection("verifications").document(str(user_id)).get()
         if doc.exists:
-            d = doc.to_dict() or {}
-            if d.get("username") or d.get("ip"):
-                return d
-    except Exception:
-        pass
+            return doc.to_dict() or {}
+    except Exception as e:
+        logger.warning(f"get_user_data error ({user_id}): {e}")
     return None
 
 
 # ==========================================
 # Discord REST API ヘルパー
 # ==========================================
-def discord_add_role(user_id: int, role_id: int):
+def discord_add_role(user_id: int, role_id: int) -> bool:
     if not BOT_TOKEN or not TARGET_GUILD_ID or not role_id:
-        return
+        logger.warning(
+            f"discord_add_role skipped: BOT_TOKEN={bool(BOT_TOKEN)}, TARGET_GUILD_ID={TARGET_GUILD_ID}, role_id={role_id}"
+        )
+        return False
     url = f"https://discord.com/api/v10/guilds/{TARGET_GUILD_ID}/members/{user_id}/roles/{role_id}"
     headers = {"Authorization": f"Bot {BOT_TOKEN}"}
     try:
         r = requests.put(url, headers=headers, timeout=10)
-        if r.status_code not in (200, 204):
-            logger.warning(f"Discord role assign failed ({role_id}): {r.status_code} {r.text}")
+        if r.status_code in (200, 204):
+            logger.info(f"Discord role assigned: user={user_id}, role={role_id}")
+            return True
+        logger.warning(f"Discord role assign failed ({role_id}): {r.status_code} {r.text}")
+        return False
     except Exception as e:
         logger.warning(f"Discord role assign error: {e}")
+        return False
 
 
 def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
@@ -340,35 +348,42 @@ def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
 
 
 # ==========================================
-# Flask アプリ（認証・アンケート専用）
+# Flask アプリ
 # ==========================================
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
 state_serializer = URLSafeTimedSerializer(app.secret_key)
 
-HTML_TEMPLATE = """
+STEP1_DISCORD_AUTH_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>認証</title></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Discord認証（ステップ1/2）</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
-  <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:420px;">
-    <h1>サーバー認証</h1>
-    <p style="color:#b4b4bc;">下のボタンを押してDiscordアカウントで認証してください（リンク有効期限: 15分／利用時間: 9:00〜23:59）。</p>
-    <a href="/oauth/login/{{ user_id }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">Discordで認証する</a>
+  <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:440px;">
+    <h1>ステップ1/2: Discordアカウント連携</h1>
+    <p style="color:#b4b4bc;line-height:1.7;">
+      まずはDiscordの認証画面でアカウント情報とメールアドレスの取得を許可してください（Firestoreに保存されます）。<br>
+      許可後、IPアドレス確認ページへ進みます。
+    </p>
+    <a href="{{ oauth_url }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">Discordで許可する</a>
   </div>
 </body>
 </html>
 """
 
-SUCCESS_TEMPLATE = """
+STEP2_IP_PAGE_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>認証成功</title></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>IP確認・認証完了（ステップ2/2）</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
-  <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:420px;">
-    <h1 style="color:#80ff80;">認証成功！</h1>
-    <p style="color:#d4d4dc;">基本権限の付与が完了しました。<br>続いて、アンケートに答えて特別ロールをゲットしよう！</p>
-    <a href="/questions/{{ user_id }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">質問ページに進む</a>
+  <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:460px;">
+    <h1 style="color:#80ff80;">ステップ2/2: IPアドレス取得完了</h1>
+    <p style="color:#d4d4dc;line-height:1.7;">
+      メールアドレスはFirestoreへ保存済みです。<br>
+      今回のアクセス元IPアドレス（<code>{{ ip_address }}</code>）も記録し、メンバーロール付与処理を実行しました。
+    </p>
+    <p style="color:#aaa;font-size:14px;">ロール付与ステータス: <strong>{{ role_status }}</strong></p>
+    <a href="/questions/{{ user_id }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:16px;">アンケートに進む</a>
   </div>
 </body>
 </html>
@@ -430,6 +445,26 @@ def _get_client_ip() -> str:
     return ip_address
 
 
+def _build_oauth_url(user_id: int) -> str:
+    state_token = state_serializer.dumps({"user_id": user_id, "purpose": "email_auth"})
+    encoded_redirect = quote(REDIRECT_URI, safe="")
+    encoded_state = quote(state_token, safe="")
+    return (
+        f"https://discord.com/api/oauth2/authorize"
+        f"?client_id={CLIENT_ID}"
+        f"&redirect_uri={encoded_redirect}"
+        f"&response_type=code"
+        f"&scope=identify%20email%20guilds%20guilds.join"
+        f"&state={encoded_state}"
+    )
+
+
+def _build_ip_verify_url(user_id: int) -> str:
+    base = WEB_URL if WEB_URL else f"http://localhost:{PORT}"
+    ip_token = state_serializer.dumps({"user_id": user_id, "purpose": "ip_verify"})
+    return f"{base}/ip-verify/{ip_token}"
+
+
 @app.route("/")
 @app.route("/ping")
 @app.route("/health")
@@ -437,29 +472,8 @@ def ping():
     return "Auth server is running!", 200
 
 
-def _render_verify_for_user(user_id: int):
-    allowed, time_msg = is_auth_time_allowed()
-    if not allowed:
-        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
-
-    ip_address = _get_client_ip()
-    blocked_info = is_ip_blocked(ip_address)
-    if blocked_info:
-        exp_str = blocked_info.get("expires_at_str", "無期限")
-        return render_template_string(
-            BLOCKED_TEMPLATE,
-            msg=f"このIPアドレスは制限されています（理由: {blocked_info.get('reason', '制限中')} / 解除予定: {exp_str}）。",
-        ), 403
-
-    if is_user_verified(user_id):
-        return render_template_string(SUCCESS_TEMPLATE, user_id=user_id)
-
-    session["target_user_id"] = user_id
-    return render_template_string(HTML_TEMPLATE, user_id=user_id)
-
-
-@app.route("/v/<token>")
-def verify_token(token):
+@app.route("/discord-auth/<token>")
+def discord_auth_entry(token):
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
@@ -472,12 +486,23 @@ def verify_token(token):
             BLOCKED_TEMPLATE,
             msg="認証リンクの有効期限（15分）が切れているか、無効なURLです。Discordから再度ボタンを押してください。",
         ), 400
-    return _render_verify_for_user(user_id)
+
+    session["target_user_id"] = user_id
+    return render_template_string(STEP1_DISCORD_AUTH_TEMPLATE, oauth_url=_build_oauth_url(user_id))
+
+
+@app.route("/v/<token>")
+def verify_token(token):
+    return discord_auth_entry(token)
 
 
 @app.route("/verify/<int:user_id>")
 def verify(user_id):
-    return _render_verify_for_user(user_id)
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+    session["target_user_id"] = user_id
+    return render_template_string(STEP1_DISCORD_AUTH_TEMPLATE, oauth_url=_build_oauth_url(user_id))
 
 
 @app.route("/oauth/login/<int:user_id>")
@@ -485,16 +510,13 @@ def oauth_login(user_id):
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
-
     session["target_user_id"] = user_id
-    state_token = state_serializer.dumps({"user_id": user_id})
-    return redirect(
-        f"https://discord.com/api/oauth2/authorize?client_id={CLIENT_ID}&redirect_uri={REDIRECT_URI}&response_type=code&scope=identify%20email%20guilds%20guilds.join&state={state_token}"
-    )
+    return redirect(_build_oauth_url(user_id))
 
 
 @app.route("/oauth/callback")
 def oauth_callback():
+    """ステップ1: Discord OAuthでメールアドレス・プロフィールをFirestoreに保存し、IP取得ページへ誘導"""
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
@@ -513,17 +535,7 @@ def oauth_callback():
         user_id = session.get("target_user_id")
 
     if not code or not user_id:
-        return "Error", 400
-
-    ip_address = _get_client_ip()
-    user_agent = request.headers.get("User-Agent", "")
-
-    blocked_info = is_ip_blocked(ip_address)
-    if blocked_info:
-        return render_template_string(
-            BLOCKED_TEMPLATE,
-            msg=f"このIPアドレスは制限中です（解除予定: {blocked_info.get('expires_at_str', '無期限')}）。",
-        ), 403
+        return "Error: missing code or user_id", 400
 
     try:
         token_res = requests.post(
@@ -580,7 +592,7 @@ def oauth_callback():
         reason_str = f"禁止サーバー所属検知 (ID: {', '.join(hit_blacklisted)})"
         discord_send_mod_log(
             "🚫 禁止サーバー所属のため認証拒否",
-            f"**ユーザー:** <@{user_id}> (`{username}` / `{user_id}`)\n**検知サーバーID:** `{', '.join(hit_blacklisted)}`\n**IP:** `{ip_address}`",
+            f"**ユーザー:** <@{user_id}> (`{username}` / `{user_id}`)\n**検知サーバーID:** `{', '.join(hit_blacklisted)}`",
             color=0xED4245,
         )
         return render_template_string(BLOCKED_TEMPLATE, msg=reason_str), 403
@@ -596,8 +608,62 @@ def oauth_callback():
         except Exception as e:
             logger.warning(f"Guild join error: {e}")
 
-    net_info = resolve_network_details(ip_address, user_agent)
     guild_names = [f"{g.get('name')} ({g.get('id')})" for g in guilds_list[:25]]
+
+    # ここでメールアドレス・プロフィールをFirestoreへ保存
+    save_user_data(
+        user_id,
+        {
+            "user_id": str(user_id),
+            "username": username,
+            "display_name": global_name,
+            "email": user_info.get("email", "none"),
+            "access_token": access_token,
+            "avatar_url": avatar_url,
+            "banner_url": banner_url,
+            "guilds": guild_names,
+            "guild_ids": list(user_guild_ids),
+            "email_verified_at": datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+
+    ip_verify_url = _build_ip_verify_url(user_id)
+    return redirect(ip_verify_url)
+
+
+@app.route("/ip-verify/<token>")
+def ip_verify_page(token):
+    """ステップ2: WebページにアクセスしたときのIPアドレスを取得・保存し、メンバーロールを付与"""
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
+    try:
+        payload = state_serializer.loads(token, max_age=900)
+        user_id = int(payload.get("user_id"))
+    except (BadSignature, SignatureExpired, ValueError, TypeError):
+        return render_template_string(
+            BLOCKED_TEMPLATE,
+            msg="IP確認リンクの有効期限（15分）が切れているか、無効なURLです。Discordから再度認証ボタンを押してください。",
+        ), 400
+
+    ip_address = _get_client_ip()
+    user_agent = request.headers.get("User-Agent", "")
+
+    blocked_info = is_ip_blocked(ip_address)
+    if blocked_info:
+        exp_str = blocked_info.get("expires_at_str", "無期限")
+        return render_template_string(
+            BLOCKED_TEMPLATE,
+            msg=f"このIPアドレスは制限されています（理由: {blocked_info.get('reason', '制限中')} / 解除予定: {exp_str}）。",
+        ), 403
+
+    existing = get_user_data(user_id) or {}
+    username = existing.get("username", str(user_id))
+    global_name = existing.get("display_name") or username
+    avatar_url = existing.get("avatar_url", "デフォルトアイコン")
+
+    net_info = resolve_network_details(ip_address, user_agent)
     same_ip_others = find_same_ip_users(user_id, ip_address)
 
     created_at_ts = ((user_id >> 22) + 1420070400000) / 1000.0
@@ -605,51 +671,53 @@ def oauth_callback():
     suspicious_flags = []
     if age_days <= 7:
         suspicious_flags.append(f"アカウント作成から{age_days}日経過（新規作成）")
-    if not avatar_hash:
+    if avatar_url == "デフォルトアイコン":
         suspicious_flags.append("デフォルトアイコン")
     if same_ip_others:
         other_list = ", ".join(f"{x.get('username', x['user_id'])} (`{x['user_id']}`)" for x in same_ip_others[:5])
         suspicious_flags.append(f"同一IPの別アカウントあり: {other_list}")
 
-    oauth_data = {
-        "user_id": str(user_id),
-        "username": username,
-        "display_name": global_name,
-        "email": user_info.get("email", "none"),
-        "ip": ip_address,
-        "access_token": access_token,
-        "avatar_url": avatar_url,
-        "banner_url": banner_url,
-        "guilds": guild_names,
-        "guild_ids": list(user_guild_ids),
-        "reverse_dns": net_info["reverse_dns"],
-        "dns_records": net_info["dns_records"],
-        "isp": net_info["isp"],
-        "org": net_info["org"],
-        "asn": net_info["asn"],
-        "geo": net_info["geo"],
-        "postal": net_info["postal"],
-        "coords": net_info["coords"],
-        "timezone": net_info["timezone"],
-        "net_flags": net_info["net_flags"],
-        "device": net_info["device"],
-        "user_agent": net_info["user_agent"],
-        "updated_at": datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    save_user_data(user_id, oauth_data)
+    save_user_data(
+        user_id,
+        {
+            "user_id": str(user_id),
+            "ip": ip_address,
+            "reverse_dns": net_info["reverse_dns"],
+            "dns_records": net_info["dns_records"],
+            "isp": net_info["isp"],
+            "org": net_info["org"],
+            "asn": net_info["asn"],
+            "geo": net_info["geo"],
+            "postal": net_info["postal"],
+            "coords": net_info["coords"],
+            "timezone": net_info["timezone"],
+            "net_flags": net_info["net_flags"],
+            "device": net_info["device"],
+            "user_agent": net_info["user_agent"],
+            "updated_at": datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
 
+    role_granted = False
     if MEMBER_ROLE_ID != 0:
-        discord_add_role(user_id, MEMBER_ROLE_ID)
+        role_granted = discord_add_role(user_id, MEMBER_ROLE_ID)
+
+    role_status = (
+        f"付与完了（ロールID: {MEMBER_ROLE_ID}）"
+        if role_granted
+        else (f"未付与（MEMBER_ROLE_ID={MEMBER_ROLE_ID} / Bot権限やロール位置を確認してください）" if MEMBER_ROLE_ID != 0 else "MEMBER_ROLE_ID 未設定")
+    )
 
     discord_send_mod_log(
-        "✅ ユーザー認証完了",
+        "✅ 認証＆IP取得完了",
         (
             f"**表示名 / 名前:** {global_name} (`{username}`)\n"
             f"**ユーザーID:** `{user_id}`\n"
+            f"**メール:** `{existing.get('email', '未取得')}`\n"
             f"**IP / 郵便番号:** `{ip_address}` / `{net_info['postal']}` ({net_info['geo']})\n"
             f"**ISP / 逆引き:** {net_info['isp']} / `{net_info['reverse_dns']}`\n"
             f"**機種・環境:** {net_info['device']}\n"
-            f"**所属サーバー数:** {len(guilds_list)}件"
+            f"**メンバーロール付与:** {'成功' if role_granted else '要確認'}"
         ),
         color=0x57F287,
     )
@@ -661,7 +729,12 @@ def oauth_callback():
             color=0xFEE75C,
         )
 
-    return render_template_string(SUCCESS_TEMPLATE, user_id=user_id)
+    return render_template_string(
+        STEP2_IP_PAGE_TEMPLATE,
+        user_id=user_id,
+        ip_address=ip_address,
+        role_status=role_status,
+    )
 
 
 @app.route("/questions/<int:user_id>")
