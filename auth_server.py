@@ -23,7 +23,7 @@ WEB_URL = (
     or os.getenv("AUTH_WEB_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
     or ""
-).rstrip("/")
+).strip().rstrip("/")
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("DISCORD_BOT_TOKEN") or "").strip()
 CLIENT_ID = (os.getenv("DISCORD_CLIENT_ID") or "").strip()
 CLIENT_SECRET = (os.getenv("DISCORD_CLIENT_SECRET") or "").strip()
@@ -45,15 +45,38 @@ LEGACY_LOG_CHANNEL_ID = _env_int("LOG_CHANNEL_ID", 0)
 MOD_LOG_CHANNEL_ID = _env_int("MOD_LOG_CHANNEL_ID", LEGACY_LOG_CHANNEL_ID)
 
 ROLE_IDS = {
+    "愛国心の塊": _env_int("ROLE_PATRIOT_ID", 0),
     "野球好き": _env_int("ROLE_BASEBALL_ID", 0),
     "サッカー好き": _env_int("ROLE_SOCCER_ID", 0),
     "バスケ好き": _env_int("ROLE_BASKET_ID", 0),
+    "天才肌": _env_int("ROLE_GENIUS_SKIN_ID", 0),
     "工作好き": _env_int("ROLE_CRAFT_ID", 0),
     "プログラミング好き": _env_int("ROLE_PROGRAMMING_ID", 0),
+    "自由人": _env_int("ROLE_FREEDOM_ID", 0),
+    "ゲームの天才": _env_int("ROLE_GAME_GENIUS_ID", 0),
+    "天才": _env_int("ROLE_GENIUS_ID", 0),
+    "浮上人": _env_int("ROLE_ACTIVE_STREAK_ID", 0),
     "面白い人": _env_int("ROLE_FUNNY_ID", 0),
     "PC勢": _env_int("ROLE_PC_ID", 0),
     "スマホ勢": _env_int("ROLE_MOBILE_ID", 0),
 }
+
+HOBBY_KEYWORD_ROLES = [
+    ("愛国", "愛国心の塊"),
+    ("日本", "愛国心の塊"),
+    ("野球", "野球好き"),
+    ("サッカー", "サッカー好き"),
+    ("バスケ", "バスケ好き"),
+    ("天才肌", "天才肌"),
+    ("工作", "工作好き"),
+    ("プログラミング", "プログラミング好き"),
+    ("プログラム", "プログラミング好き"),
+    ("自由", "自由人"),
+    ("ゲームの天才", "ゲームの天才"),
+    ("ゲーム", "ゲームの天才"),
+    ("天才", "天才"),
+    ("浮上", "浮上人"),
+]
 
 firebase_creds_json = (
     os.getenv("FIREBASE_CREDENTIALS") or os.getenv("FIREBASE_CREDENTIALS_JSON") or ""
@@ -154,62 +177,67 @@ def resolve_network_details(ip: str, user_agent: str = "") -> dict:
             pass
 
         try:
-            fields = "status,country,regionName,city,zip,lat,lon,timezone,isp,org,as,mobile,proxy,hosting,reverse"
-            r = requests.get(f"http://ip-api.com/json/{ip}?fields={fields}&lang=ja", timeout=6)
-            if r.status_code == 200:
-                j = r.json()
-                if j.get("status") == "success":
-                    geo_parts = [p for p in (j.get("country"), j.get("regionName"), j.get("city")) if p]
-                    if geo_parts:
-                        geo_info = " ".join(geo_parts)
-                    if j.get("zip"):
-                        postal_code = str(j["zip"]).strip()
-                    if j.get("lat") is not None and j.get("lon") is not None:
-                        coords_str = f"{j['lat']}, {j['lon']}"
-                    if j.get("timezone"):
-                        timezone_str = str(j["timezone"])
-                    isp_info = j.get("isp") or "不明"
-                    org_info = j.get("org") or "不明"
-                    asn_info = j.get("as") or "不明"
-                    if j.get("mobile"):
-                        net_flags.append("モバイル回線")
-                    if j.get("proxy"):
+            r2 = requests.get(f"https://ipwho.is/{ip}?lang=ja", timeout=6)
+            if r2.status_code == 200:
+                j2 = r2.json()
+                if j2.get("success") is not False:
+                    if j2.get("postal"):
+                        postal_code = str(j2["postal"]).strip()
+                    g2 = " ".join([p for p in (j2.get("country"), j2.get("region"), j2.get("city")) if p])
+                    if g2:
+                        geo_info = g2
+                    if j2.get("latitude") is not None and j2.get("longitude") is not None:
+                        coords_str = f"{j2['latitude']}, {j2['longitude']}"
+                    tz_obj = j2.get("timezone")
+                    if isinstance(tz_obj, dict) and tz_obj.get("id"):
+                        timezone_str = tz_obj["id"]
+                    elif isinstance(tz_obj, str) and tz_obj:
+                        timezone_str = tz_obj
+                    conn = j2.get("connection") or {}
+                    isp_info = conn.get("isp") or "不明"
+                    org_info = conn.get("org") or "不明"
+                    if conn.get("asn"):
+                        asn_info = f"AS{conn['asn']}"
+                    sec = j2.get("security") or {}
+                    if sec.get("vpn") or sec.get("proxy") or sec.get("tor"):
                         net_flags.append("プロキシ/VPN疑い")
-                    if j.get("hosting"):
+                    if sec.get("hosting"):
                         net_flags.append("データセンター/ホスティング")
-                    if j.get("reverse") and reverse_dns == "逆引き不可":
-                        reverse_dns = j["reverse"]
-                        dns_records.append(f"PTR: {reverse_dns}")
         except Exception:
             pass
 
-        if postal_code == "不明" or geo_info == "不明":
+        if postal_code == "不明" or geo_info == "不明" or isp_info == "不明":
             try:
-                r2 = requests.get(f"https://ipwho.is/{ip}?lang=ja", timeout=6)
-                if r2.status_code == 200:
-                    j2 = r2.json()
-                    if j2.get("success") is not False:
-                        if postal_code == "不明" and j2.get("postal"):
-                            postal_code = str(j2["postal"]).strip()
+                fields = "status,country,regionName,city,zip,lat,lon,timezone,isp,org,as,mobile,proxy,hosting,reverse"
+                r = requests.get(f"http://ip-api.com/json/{ip}?fields={fields}&lang=ja", timeout=6)
+                if r.status_code == 200:
+                    j = r.json()
+                    if j.get("status") == "success":
                         if geo_info == "不明":
-                            g2 = " ".join([p for p in (j2.get("country"), j2.get("region"), j2.get("city")) if p])
-                            if g2:
-                                geo_info = g2
-                        if coords_str == "不明" and j2.get("latitude") is not None and j2.get("longitude") is not None:
-                            coords_str = f"{j2['latitude']}, {j2['longitude']}"
-                        if timezone_str == "不明":
-                            tz_obj = j2.get("timezone")
-                            if isinstance(tz_obj, dict) and tz_obj.get("id"):
-                                timezone_str = tz_obj["id"]
-                            elif isinstance(tz_obj, str) and tz_obj:
-                                timezone_str = tz_obj
-                        conn = j2.get("connection") or {}
-                        if isp_info == "不明" and conn.get("isp"):
-                            isp_info = conn["isp"]
-                        if org_info == "不明" and conn.get("org"):
-                            org_info = conn["org"]
-                        if asn_info == "不明" and conn.get("asn"):
-                            asn_info = f"AS{conn['asn']}"
+                            geo_parts = [p for p in (j.get("country"), j.get("regionName"), j.get("city")) if p]
+                            if geo_parts:
+                                geo_info = " ".join(geo_parts)
+                        if postal_code == "不明" and j.get("zip"):
+                            postal_code = str(j["zip"]).strip()
+                        if coords_str == "不明" and j.get("lat") is not None and j.get("lon") is not None:
+                            coords_str = f"{j['lat']}, {j['lon']}"
+                        if timezone_str == "不明" and j.get("timezone"):
+                            timezone_str = str(j["timezone"])
+                        if isp_info == "不明":
+                            isp_info = j.get("isp") or "不明"
+                        if org_info == "不明":
+                            org_info = j.get("org") or "不明"
+                        if asn_info == "不明":
+                            asn_info = j.get("as") or "不明"
+                        if j.get("mobile") and "モバイル回線" not in net_flags:
+                            net_flags.append("モバイル回線")
+                        if j.get("proxy") and "プロキシ/VPN疑い" not in net_flags:
+                            net_flags.append("プロキシ/VPN疑い")
+                        if j.get("hosting") and "データセンター/ホスティング" not in net_flags:
+                            net_flags.append("データセンター/ホスティング")
+                        if j.get("reverse") and reverse_dns == "逆引き不可":
+                            reverse_dns = j["reverse"]
+                            dns_records.append(f"PTR: {reverse_dns}")
             except Exception:
                 pass
 
@@ -340,7 +368,7 @@ def discord_send_mod_log(title: str, description: str, color: int = 0x5865F2):
 
 
 app = Flask(__name__)
-app.secret_key = os.getenv("FLASK_SECRET_KEY", "samon_secret_key")
+app.secret_key = (os.getenv("FLASK_SECRET_KEY") or os.getenv("SECRET_KEY") or "samon-bot-secret-key").strip()
 state_serializer = URLSafeTimedSerializer(app.secret_key)
 
 STEP1_DISCORD_AUTH_TEMPLATE = """
@@ -351,7 +379,7 @@ STEP1_DISCORD_AUTH_TEMPLATE = """
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:440px;">
     <h1>ステップ1/2: Discordアカウント連携</h1>
     <p style="color:#b4b4bc;line-height:1.7;">
-      まずはDiscordの認証画面でアカウント情報とメールアドレスの取得を許可してください（Firestoreに保存されます）。<br>
+      まずはDiscordの認証画面でアカウント情報とメールアドレスの取得を許可してください。<br>
       許可後、IPアドレス確認ページへ進みます。
     </p>
     <a href="{{ oauth_url }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">Discordで許可する</a>
@@ -368,11 +396,10 @@ STEP2_IP_PAGE_TEMPLATE = """
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:460px;">
     <h1 style="color:#80ff80;">ステップ2/2: IPアドレス取得完了</h1>
     <p style="color:#d4d4dc;line-height:1.7;">
-      メールアドレスはFirestoreへ保存済みです。<br>
-      今回のアクセス元IPアドレス（<code>{{ ip_address }}</code>）も記録し、メンバーロール付与処理を実行しました。
+      認証情報の保存とアクセス元IPアドレス（<code>{{ ip_address }}</code>）の確認が完了し、メンバーロール付与処理を実行しました。
     </p>
     <p style="color:#aaa;font-size:14px;">ロール付与ステータス: <strong>{{ role_status }}</strong></p>
-    <a href="/questions/{{ user_id }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:16px;">アンケートに進む</a>
+    <a href="{{ questionnaire_url }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:16px;">アンケートに進む</a>
   </div>
 </body>
 </html>
@@ -385,14 +412,15 @@ QUESTIONNAIRE_TEMPLATE = """
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;min-height:100vh;padding:20px;margin:0;">
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:30px;border-radius:18px;width:100%;max-width:500px;">
     <h1 style="color:#80ff80;text-align:center;margin-bottom:15px;">スペシャルアンケート</h1>
-    <form action="/submit-answers/{{ user_id }}" method="POST">
+    <form action="/submit-answers" method="POST">
+      <input type="hidden" name="token" value="{{ q_token }}">
       <div style="margin-bottom:15px;"><label>自分は面白いと思いますか？</label>
         <select name="q1_funny" style="width:100%;padding:8px;background:#222;color:#fff;border-radius:6px;"><option value="はい">はい</option><option value="いいえ">いいえ</option></select>
       </div>
       <div style="margin-bottom:15px;"><label>主なゲーム環境は？</label>
         <select name="q2_platform" style="width:100%;padding:8px;background:#222;color:#fff;border-radius:6px;"><option value="PC">PC</option><option value="スマホ">スマホ</option><option value="その他">その他</option></select>
       </div>
-      <div style="margin-bottom:15px;"><label>趣味やマイブーム（野球 / プログラミング / 工作 等）</label>
+      <div style="margin-bottom:15px;"><label>趣味やマイブーム（野球 / サッカー / バスケ / 工作 / プログラミング 等）</label>
         <input type="text" name="q3_hobby" placeholder="例: 野球、プログラミング" required style="width:100%;padding:8px;background:#222;color:#fff;border-radius:6px;border:1px solid #444;">
       </div>
       <button type="submit" style="width:100%;padding:12px;background:#5865F2;color:#fff;border:none;border-radius:10px;font-weight:bold;cursor:pointer;">回答を送信してロールを受け取る</button>
@@ -452,6 +480,15 @@ def _build_ip_verify_url(user_id: int) -> str:
     base = WEB_URL if WEB_URL else f"http://localhost:{PORT}"
     ip_token = state_serializer.dumps({"user_id": user_id, "purpose": "ip_verify"})
     return f"{base}/ip-verify/{ip_token}"
+
+
+def _build_questionnaire_token(user_id: int) -> str:
+    return state_serializer.dumps({"user_id": user_id, "purpose": "questionnaire"})
+
+
+def _build_questionnaire_url(user_id: int) -> str:
+    base = WEB_URL if WEB_URL else f"http://localhost:{PORT}"
+    return f"{base}/q/{_build_questionnaire_token(user_id)}"
 
 
 @app.route("/")
@@ -719,7 +756,27 @@ def ip_verify_page(token):
         user_id=user_id,
         ip_address=ip_address,
         role_status=role_status,
+        questionnaire_url=_build_questionnaire_url(user_id),
     )
+
+
+@app.route("/q/<token>")
+def questionnaire_by_token(token):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+
+    try:
+        payload = state_serializer.loads(token, max_age=1800)
+        user_id = int(payload.get("user_id"))
+    except (BadSignature, SignatureExpired, ValueError, TypeError):
+        return render_template_string(
+            BLOCKED_TEMPLATE,
+            msg="アンケートリンクの有効期限が切れているか、無効なURLです。",
+        ), 400
+
+    session["target_user_id"] = user_id
+    return render_template_string(QUESTIONNAIRE_TEMPLATE, q_token=_build_questionnaire_token(user_id))
 
 
 @app.route("/questions/<int:user_id>")
@@ -729,15 +786,37 @@ def questions_page(user_id):
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
 
     session["target_user_id"] = user_id
-    return render_template_string(QUESTIONNAIRE_TEMPLATE, user_id=user_id)
+    return render_template_string(QUESTIONNAIRE_TEMPLATE, q_token=_build_questionnaire_token(user_id))
 
 
-@app.route("/submit-answers/<int:user_id>", methods=["POST"])
-def submit_answers(user_id):
+@app.route("/submit-answers", methods=["POST"])
+def submit_answers_signed():
     allowed, time_msg = is_auth_time_allowed()
     if not allowed:
         return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
 
+    token = request.form.get("token", "")
+    try:
+        payload = state_serializer.loads(token, max_age=1800)
+        user_id = int(payload.get("user_id"))
+    except (BadSignature, SignatureExpired, ValueError, TypeError):
+        return render_template_string(
+            BLOCKED_TEMPLATE,
+            msg="フォームの有効期限が切れています。もう一度やり直してください。",
+        ), 400
+
+    return _process_questionnaire_submission(user_id)
+
+
+@app.route("/submit-answers/<int:user_id>", methods=["POST"])
+def submit_answers_legacy(user_id):
+    allowed, time_msg = is_auth_time_allowed()
+    if not allowed:
+        return render_template_string(BLOCKED_TEMPLATE, msg=time_msg), 503
+    return _process_questionnaire_submission(user_id)
+
+
+def _process_questionnaire_submission(user_id: int):
     answers = {
         "q1_funny": request.form.get("q1_funny", ""),
         "q2_platform": request.form.get("q2_platform", ""),
@@ -752,14 +831,9 @@ def submit_answers(user_id):
         roles_to_add.append(ROLE_IDS["スマホ勢"])
 
     hobby = answers["q3_hobby"]
-    for key, r_id in [
-        ("野球", ROLE_IDS["野球好き"]),
-        ("サッカー", ROLE_IDS["サッカー好き"]),
-        ("バスケ", ROLE_IDS["バスケ好き"]),
-        ("工作", ROLE_IDS["工作好き"]),
-        ("プログラミング", ROLE_IDS["プログラミング好き"]),
-    ]:
-        if key in hobby and r_id != 0:
+    for keyword, role_name in HOBBY_KEYWORD_ROLES:
+        r_id = ROLE_IDS.get(role_name, 0)
+        if keyword in hobby and r_id != 0 and r_id not in roles_to_add:
             roles_to_add.append(r_id)
 
     for r_id in roles_to_add:
