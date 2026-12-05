@@ -374,13 +374,11 @@ state_serializer = URLSafeTimedSerializer(app.secret_key)
 STEP1_DISCORD_AUTH_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ja">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Discord認証（ステップ1/2）</title></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>認証</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:440px;">
-    <h1>ステップ1/2: Discordアカウント連携</h1>
+    <h1>認証</h1>
     <p style="color:#b4b4bc;line-height:1.7;">
-      まずはDiscordの認証画面でアカウント情報とメールアドレスの取得を許可してください。<br>
-      許可後、IPアドレス確認ページへ進みます。
     </p>
     <a href="{{ oauth_url }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:20px;">Discordで許可する</a>
   </div>
@@ -394,11 +392,10 @@ STEP2_IP_PAGE_TEMPLATE = """
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>IP確認・認証完了（ステップ2/2）</title></head>
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:460px;">
-    <h1 style="color:#80ff80;">ステップ2/2: IPアドレス取得完了</h1>
+    <h1 style="color:#80ff80;">認証完了</h1>
     <p style="color:#d4d4dc;line-height:1.7;">
-      認証情報の保存とアクセス元IPアドレス（<code>{{ ip_address }}</code>）の確認が完了し、メンバーロール付与処理を実行しました。
+      認証完了しました。ディスコードを確認してみてください。
     </p>
-    <p style="color:#aaa;font-size:14px;">ロール付与ステータス: <strong>{{ role_status }}</strong></p>
     <a href="{{ questionnaire_url }}" style="background:#5865F2;color:#fff;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;display:inline-block;margin-top:16px;">アンケートに進む</a>
   </div>
 </body>
@@ -448,7 +445,7 @@ BLOCKED_TEMPLATE = """
 <body style="background:#0e0e11;color:#fff;font-family:'Noto Sans JP',sans-serif;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;">
   <div style="background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.12);padding:40px;border-radius:18px;text-align:center;max-width:440px;">
     <h1 style="color:#ff6b6b;">認証拒否</h1>
-    <p>{{ msg or "このIPアドレス、アカウント、または所属サーバーはブロック対象のため認証できません。" }}</p>
+    <p>{{ msg or "あなたはIPブロックにより、認証を拒否されました。" }}</p>
   </div>
 </body>
 </html>
